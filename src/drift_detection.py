@@ -57,12 +57,12 @@ def population_stability_index(
 
 
 def psi_status(psi: float) -> str:
-    """Stable / moderate / significant based on PSI."""
+    """Return status for display: Stable (PSI < 0.1), Moderate drift (0.1–0.2), Severe drift (≥ 0.2)."""
     if psi < PSI_STABLE:
-        return "stable"
+        return "Stable"
     if psi < PSI_MODERATE:
-        return "moderate drift"
-    return "significant drift"
+        return "Moderate drift"
+    return "Severe drift"
 
 
 def psi_per_feature(

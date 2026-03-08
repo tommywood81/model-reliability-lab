@@ -49,6 +49,7 @@ from src.config import (
     DATASET_LENDING_CLUB,
     DEFAULT_ROLLING_WINDOW,
     RANDOM_SEED,
+    SCENARIOS,
 )
 from src.data_loader import (
     SPLIT_FUTURE_OOS,
@@ -90,37 +91,47 @@ st.set_page_config(page_title="Model Reliability Lab", layout="wide")
 SESSION_DATA = "dashboard_data"
 SESSION_MODELS = "dashboard_models"
 SESSION_DATASET = "dashboard_dataset"
+SESSION_CUTOFF = "dashboard_train_cutoff"
 SESSION_BASELINE_PREDICTIONS = "dashboard_baseline_predictions"
 SESSION_SIMULATION_RESULT = "dashboard_simulation_result"
 SESSION_DRIFT_PARAMS = "dashboard_drift_params"
 
 
-def _get_cached_data(dataset_name: str) -> dict | None:
-    """Return cached preprocessed data for dataset if present and still current."""
+def _get_cached_data(dataset_name: str, train_cutoff_year: int | None = None) -> dict | None:
+    """Return cached preprocessed data for dataset/cutoff if present and still current."""
     if st.session_state.get(SESSION_DATASET) != dataset_name:
+        return None
+    if st.session_state.get(SESSION_CUTOFF) != train_cutoff_year:
         return None
     return st.session_state.get(SESSION_DATA)
 
 
-def _get_cached_models(dataset_name: str) -> dict | None:
-    """Return cached trained models for dataset if present and still current."""
+def _get_cached_models(dataset_name: str, train_cutoff_year: int | None = None) -> dict | None:
+    """Return cached trained models for dataset/cutoff if present and still current."""
     if st.session_state.get(SESSION_DATASET) != dataset_name:
+        return None
+    if st.session_state.get(SESSION_CUTOFF) != train_cutoff_year:
         return None
     return st.session_state.get(SESSION_MODELS)
 
 
 @st.cache_data(show_spinner=True, ttl=3600)
-def load_and_preprocess(dataset_name: str) -> dict:
-    """Load dataset, temporal split, fit preprocessor. Cached 1h."""
-    logger.info("Loading and preprocessing dataset: %s", dataset_name)
+def load_and_preprocess(dataset_name: str, train_cutoff_year: int | None = None) -> dict:
+    """Load dataset, temporal split, fit preprocessor. Cached 1h. train_cutoff_year used for Lending Club."""
+    logger.info("Loading and preprocessing dataset: %s cutoff=%s", dataset_name, train_cutoff_year)
     load_fn, target_col = get_dataset_load_fn(dataset_name)
     raw_path = ROOT / "data" / "raw"
+    kwargs: dict = {}
     if dataset_name == DATASET_HOME_CREDIT:
-        train_df, val_df, future_df, year_ranges = load_fn(raw_path, nrows=30_000)
+        kwargs = {"nrows": 30_000}
     elif dataset_name == DATASET_LENDING_CLUB:
-        train_df, val_df, future_df, year_ranges = load_fn(raw_path, nrows=150_000)
-    else:
-        train_df, val_df, future_df, year_ranges = load_fn(raw_path)
+        kwargs = {"nrows": 150_000, "train_cutoff_year": train_cutoff_year}
+    result = load_fn(raw_path, **kwargs)
+    (
+        train_df, val_df, future_df, year_ranges,
+        train_years, val_years, future_years,
+        train_months, val_months, future_months,
+    ) = result
     num_cols, cat_cols = get_preprocessor_config(dataset_name)
     feature_cols = [c for c in (num_cols + cat_cols) if c in train_df.columns]
     for df in (train_df, val_df, future_df):
@@ -142,14 +153,20 @@ def load_and_preprocess(dataset_name: str) -> dict:
         "val_df": val_df,
         "future_df": future_df,
         "year_ranges": year_ranges,
+        "train_years": train_years,
+        "val_years": val_years,
+        "future_years": future_years,
+        "train_months": train_months,
+        "val_months": val_months,
+        "future_months": future_months,
     }
 
 
 @st.cache_resource(show_spinner=True)
-def get_trained_models_cached(dataset_name: str):
-    """Train and cache models. Runs once per session per dataset. Never retrains on slider move."""
-    logger.info("Training models for dataset: %s", dataset_name)
-    data = load_and_preprocess(dataset_name)
+def get_trained_models_cached(dataset_name: str, train_cutoff_year: int | None = None):
+    """Train and cache models. Runs once per session per dataset/cutoff. Never retrains on slider move."""
+    logger.info("Training models for dataset: %s cutoff=%s", dataset_name, train_cutoff_year)
+    data = load_and_preprocess(dataset_name, train_cutoff_year)
     return train_models(data["X_train"], data["y_train"])
 
 
@@ -186,33 +203,62 @@ ALERT_SENSITIVITY_OPTIONS = {
     "Sensitive (90th percentile)": 90,
 }
 
+MONTH_NAMES = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
 
-def render_controls(key_prefix: str) -> tuple[float, float, str, int, int]:
-    """Render sidebar controls. Sliders do NOT trigger simulation; only 'Run Simulation' does."""
+DOWNTURN_PCT_OPTIONS = [0, 2, 4, 6, 8]  # 0–8% discrete
+
+
+def render_controls(
+    key_prefix: str,
+    dataset_name: str,
+    year_ranges: dict,
+) -> tuple[float, float, str, int, int, int, int]:
+    """
+    Render sidebar controls. Returns (noise, downturn, speed, rolling_window, alert_pct,
+    drift_start_year, drift_start_month). Training cutoff is set separately for Lending Club.
+    """
+    st.sidebar.markdown("### Scenario")
+    scenario_labels = [s[0] for s in SCENARIOS]
+    scenario_idx = st.sidebar.selectbox(
+        "Preset scenario",
+        options=range(len(SCENARIOS)),
+        format_func=lambda i: scenario_labels[i],
+        index=0,
+        key=f"{key_prefix}_scenario",
+    )
+    name, noise_pct, downturn_pct, speed = SCENARIOS[scenario_idx]
+    st.sidebar.caption(name)
+
     st.sidebar.markdown("### Drift parameters")
-    noise_pct = st.sidebar.slider(
+    default_noise = min(20, int(round(noise_pct * 100)))
+    noise_level = st.sidebar.slider(
         "Feature Noise (%)",
         min_value=0,
-        max_value=30,
-        value=5,
-        step=5,
-        help="Simulates data drift. Applied when you click Run Simulation.",
+        max_value=20,
+        value=default_noise,
+        step=2,
+        help="Covariate drift: 0–20%. Applied when you click Run Simulation.",
         key=f"{key_prefix}_noise",
-    )
-    downturn_severity_pct = st.sidebar.slider(
+    ) / 100.0
+    default_downturn = min(8, int(round(downturn_pct * 100)))
+    downturn_idx = DOWNTURN_PCT_OPTIONS.index(default_downturn) if default_downturn in DOWNTURN_PCT_OPTIONS else 0
+    downturn_severity_pct = st.sidebar.selectbox(
         "Economic Downturn Severity (%)",
-        min_value=0,
-        max_value=30,
-        value=10,
-        step=5,
-        help="Label/concept drift severity. Applied when you click Run Simulation.",
+        options=DOWNTURN_PCT_OPTIONS,
+        index=downturn_idx,
+        format_func=lambda x: f"{x}%",
+        help="Label/concept drift. Above 8% is unrealistic.",
         key=f"{key_prefix}_downturn_severity",
     )
+    downturn_severity = downturn_severity_pct / 100.0
     downturn_speed = st.sidebar.selectbox(
-        "Economic Downturn Speed",
-        options=["Gradual", "Moderate", "Sudden"],
-        index=0,
-        help="Concept drift speed.",
+        "Downturn speed",
+        options=["Gradual", "Sudden", "Shock"],
+        index=["Gradual", "Sudden", "Shock"].index(speed),
+        help="Gradual = drift accumulates over time. Sudden = step change. Shock = abrupt spike then recovery.",
         key=f"{key_prefix}_downturn_speed",
     )
     rolling_window = st.sidebar.slider(
@@ -221,7 +267,7 @@ def render_controls(key_prefix: str) -> tuple[float, float, str, int, int]:
         max_value=2000,
         value=DEFAULT_ROLLING_WINDOW,
         step=100,
-        help="Rolling window for Brier chart.",
+        help="Rolling window for Brier and PSI-over-time charts.",
         key=f"{key_prefix}_rolling_window",
     )
     alert_option = st.sidebar.selectbox(
@@ -231,12 +277,41 @@ def render_controls(key_prefix: str) -> tuple[float, float, str, int, int]:
         key=f"{key_prefix}_alert_sensitivity",
     )
     alert_percentile = ALERT_SENSITIVITY_OPTIONS[alert_option]
+
+    # Drift start date
+    try:
+        future_range = year_ranges.get(SPLIT_FUTURE_OOS, "")
+        if "–" in future_range:
+            parts = future_range.split("–")
+            y1, y2 = int(parts[0].strip()), int(parts[1].strip())
+        else:
+            y1, y2 = 2017, 2018
+    except Exception:
+        y1, y2 = 2017, 2018
+    drift_start_year_out = st.sidebar.number_input(
+        "Drift start year",
+        min_value=y1,
+        max_value=y2 + 1,
+        value=y1,
+        step=1,
+        key=f"{key_prefix}_drift_year",
+    )
+    drift_start_month_out = st.sidebar.selectbox(
+        "Drift start month",
+        options=range(12),
+        format_func=lambda i: MONTH_NAMES[i],
+        index=5,  # June
+        key=f"{key_prefix}_drift_month",
+    )
+
     return (
-        noise_pct / 100.0,
-        downturn_severity_pct / 100.0,
+        noise_level,
+        downturn_severity,
         downturn_speed,
         rolling_window,
         alert_percentile,
+        drift_start_year_out,
+        drift_start_month_out,
     )
 
 
@@ -254,6 +329,8 @@ def run_simulation_and_store(
         data["X_future"],
         data["y_future"],
         params,
+        future_years=data.get("future_years"),
+        future_months=data.get("future_months"),
     )
 
 
@@ -261,14 +338,28 @@ def render_dataset_tab(dataset_name: str) -> None:
     """Load data and models once; run simulation only when 'Run Simulation' is clicked."""
     key_prefix = dataset_name.replace(" ", "_").lower()
 
-    # 1) Ensure data is in session_state (load at most once per dataset)
-    cached_data = _get_cached_data(dataset_name)
+    # Training cutoff year (Lending Club only) — must be set before load
+    train_cutoff_year: int | None = None
+    if dataset_name == DATASET_LENDING_CLUB:
+        train_cutoff_year = st.sidebar.number_input(
+            "Training cutoff year",
+            min_value=2008,
+            max_value=2016,
+            value=2014,
+            step=1,
+            help="Validation = cutoff+1 to cutoff+2, Future = cutoff+3 to cutoff+4.",
+            key=f"{key_prefix}_cutoff_year",
+        )
+
+    # 1) Ensure data is in session_state (load at most once per dataset/cutoff)
+    cached_data = _get_cached_data(dataset_name, train_cutoff_year)
     if cached_data is None:
         try:
-            logger.info("Loading dataset: %s", dataset_name)
-            cached_data = load_and_preprocess(dataset_name)
+            logger.info("Loading dataset: %s cutoff=%s", dataset_name, train_cutoff_year)
+            cached_data = load_and_preprocess(dataset_name, train_cutoff_year)
             st.session_state[SESSION_DATA] = cached_data
             st.session_state[SESSION_DATASET] = dataset_name
+            st.session_state[SESSION_CUTOFF] = train_cutoff_year
             st.session_state[SESSION_MODELS] = None
             st.session_state[SESSION_BASELINE_PREDICTIONS] = None
             st.session_state[SESSION_SIMULATION_RESULT] = None
@@ -278,13 +369,12 @@ def render_dataset_tab(dataset_name: str) -> None:
     data = cached_data
 
     # 2) Models: only after "Train Models" is clicked (no auto-train on slider move)
-    cached_models = _get_cached_models(dataset_name)
+    cached_models = _get_cached_models(dataset_name, train_cutoff_year)
     if cached_models is None:
         if st.sidebar.button("Train Models", key=f"{key_prefix}_train", type="primary"):
             logger.info("Training models for: %s", dataset_name)
-            cached_models = get_trained_models_cached(dataset_name)
+            cached_models = get_trained_models_cached(dataset_name, train_cutoff_year)
             st.session_state[SESSION_MODELS] = cached_models
-            # Baseline predictions (no drift) — compute once, cache in session_state
             baseline = compute_baseline_predictions(
                 cached_models,
                 data["X_val"],
@@ -294,7 +384,10 @@ def render_dataset_tab(dataset_name: str) -> None:
             )
             st.session_state[SESSION_BASELINE_PREDICTIONS] = baseline
             st.session_state[SESSION_SIMULATION_RESULT] = None
-            st.session_state[SESSION_DRIFT_PARAMS] = DriftParams(noise_level=0.0, downturn_severity=0.0, downturn_speed="Gradual", random_state=RANDOM_SEED)
+            st.session_state[SESSION_DRIFT_PARAMS] = DriftParams(
+                noise_level=0.0, downturn_severity=0.0, downturn_speed="Gradual",
+                random_state=RANDOM_SEED, drift_start_year=None, drift_start_month=None,
+            )
             st.rerun()
         else:
             st.info("Click **Train Models** in the sidebar to train and run baseline evaluation.")
@@ -302,9 +395,10 @@ def render_dataset_tab(dataset_name: str) -> None:
     models = cached_models
 
     # 3) Controls (sliders do not trigger simulation)
-    noise_level, downturn_severity, downturn_speed, window, alert_percentile = render_controls(
-        key_prefix
-    )
+    (
+        noise_level, downturn_severity, downturn_speed, window, alert_percentile,
+        drift_start_year, drift_start_month,
+    ) = render_controls(key_prefix, dataset_name, data["year_ranges"])
 
     # 4) Run Simulation button: only then run drift and update session_state
     if st.sidebar.button("Run Simulation", key=f"{key_prefix}_run_sim", type="primary"):
@@ -313,6 +407,8 @@ def render_dataset_tab(dataset_name: str) -> None:
             downturn_severity=downturn_severity,
             downturn_speed=downturn_speed,
             random_state=RANDOM_SEED,
+            drift_start_year=drift_start_year,
+            drift_start_month=drift_start_month,
         )
         result = run_simulation_and_store(dataset_name, data, models, params)
         st.session_state[SESSION_SIMULATION_RESULT] = result
@@ -330,14 +426,65 @@ def render_dataset_tab(dataset_name: str) -> None:
     # Determine if we're showing baseline (no drift) or simulation results
     is_baseline = st.session_state.get(SESSION_SIMULATION_RESULT) is None
 
-    # 6) Year range display
+    # 6) Model Lifecycle Timeline
     year_ranges = data.get("year_ranges", {})
-    if year_ranges:
-        st.markdown(
-            f"**Training Period:** {year_ranges.get(SPLIT_TRAIN, '—')} · "
-            f"**Validation (Out-of-Sample):** {year_ranges.get(SPLIT_VALIDATION_OOS, '—')} · "
-            f"**Future Holdout (Out-of-Sample):** {year_ranges.get(SPLIT_FUTURE_OOS, '—')}"
-        )
+    train_range = year_ranges.get(SPLIT_TRAIN, "—")
+    val_range = year_ranges.get(SPLIT_VALIDATION_OOS, "—")
+    future_range = year_ranges.get(SPLIT_FUTURE_OOS, "—")
+    try:
+        if "–" in train_range and "–" in val_range and "–" in future_range:
+            t1, t2 = [int(x.strip()) for x in train_range.split("–")]
+            v1, v2 = [int(x.strip()) for x in val_range.split("–")]
+            f1, f2 = [int(x.strip()) for x in future_range.split("–")]
+            prod_end = f2 + 4
+            y_min, y_max = t1, prod_end
+            fig_timeline = go.Figure()
+            fig_timeline.add_shape(type="rect", x0=t1, x1=t2+0.5, y0=0, y1=1, line=dict(width=0), fillcolor="rgba(31,119,180,0.4)")
+            fig_timeline.add_shape(type="rect", x0=v1, x1=v2+0.5, y0=0, y1=1, line=dict(width=0), fillcolor="rgba(255,127,14,0.4)")
+            fig_timeline.add_shape(type="rect", x0=f1, x1=f2+0.5, y0=0, y1=1, line=dict(width=0), fillcolor="rgba(44,160,44,0.4)")
+            fig_timeline.add_shape(type="rect", x0=f2+0.5, x1=prod_end, y0=0, y1=1, line=dict(width=0), fillcolor="rgba(128,128,128,0.3)")
+            fig_timeline.update_layout(xaxis=dict(range=[y_min, y_max], title="Year"), yaxis=dict(showticklabels=False, range=[-0.1, 1.1]), height=120, margin=dict(t=10,b=30), showlegend=False)
+            fig_timeline.add_annotation(x=(t1+t2)/2, y=0.5, text="Training", showarrow=False, font=dict(size=11))
+            fig_timeline.add_annotation(x=(v1+v2)/2, y=0.5, text="Validation (OOS)", showarrow=False, font=dict(size=11))
+            fig_timeline.add_annotation(x=(f1+f2)/2, y=0.5, text="Future Holdout (OOS)", showarrow=False, font=dict(size=11))
+            fig_timeline.add_annotation(x=(f2+0.5+prod_end)/2, y=0.5, text="Production Monitoring", showarrow=False, font=dict(size=11))
+            st.plotly_chart(fig_timeline, use_container_width=True)
+    except Exception:
+        pass
+    st.markdown(
+        f"**Training Period:** {train_range} · **Validation (OOS):** {val_range} · "
+        f"**Future Holdout (OOS):** {future_range}"
+    )
+    st.caption("Training cutoff year drives validation (cutoff+1 to cutoff+2) and future (cutoff+3 to cutoff+4).")
+    st.divider()
+
+    # 6b) Drift Types Demonstration
+    st.subheader("Drift Types Demonstration")
+    future_years_demo = data.get("future_years")
+    train_df_demo = data["train_df"]
+    future_df_demo = data["future_df"]
+    with st.expander("Covariate Drift — Feature distribution before and after"):
+        num_cols_d, cat_cols_d = get_preprocessor_config(dataset_name)
+        feat_first = next((c for c in (num_cols_d + cat_cols_d) if c in train_df_demo.columns and c in future_df_demo.columns), None)
+        if feat_first:
+            fig_hist = go.Figure()
+            fig_hist.add_trace(go.Histogram(x=train_df_demo[feat_first].dropna(), name="Train", opacity=0.6, nbinsx=30))
+            fig_hist.add_trace(go.Histogram(x=future_df_demo[feat_first].dropna(), name="Future", opacity=0.6, nbinsx=30))
+            fig_hist.update_layout(barmode="overlay", title=f"Feature: {feat_first}", xaxis_title=feat_first, height=300)
+            st.plotly_chart(fig_hist, use_container_width=True)
+        st.caption("Covariate drift: input feature distributions change between train and future (e.g. income, FICO).")
+    with st.expander("Concept Drift — Calibration before and after"):
+        st.caption("Concept drift: relationship between features and target changes; calibration worsens (see Calibration section above).")
+    with st.expander("Label Drift — Default rate over time"):
+        if future_years_demo is not None and len(future_years_demo) == len(np.asarray(data["y_future"]).ravel()):
+            y_f = np.asarray(data["y_future"]).ravel()
+            uniq_y = sorted(np.unique(future_years_demo))
+            rates = [float(np.mean(y_f[future_years_demo == y])) for y in uniq_y]
+            fig_label = go.Figure()
+            fig_label.add_trace(go.Scatter(x=uniq_y, y=rates, mode="lines+markers", name="Default rate"))
+            fig_label.update_layout(title="Default Rate vs Year", xaxis_title="Year", yaxis_title="Default rate", height=300)
+            st.plotly_chart(fig_label, use_container_width=True)
+        st.caption("Label drift: target distribution shifts over time (e.g. higher default rate in crisis).")
     st.divider()
 
     # 7) Baseline vs current metrics (Brier + accuracy)
@@ -407,49 +554,132 @@ def render_dataset_tab(dataset_name: str) -> None:
                 delta = f" (ΔBrier {d_b:+.3f}, ΔAcc {d_a:+.3f})"
             st.caption(f"{name} — Brier: {b:.4f}, Accuracy: {acc:.4f}{delta}")
 
-    # 8) Calibration curve (reuses existing predictions)
-    st.subheader("Model Calibration")
-    y_future_arr = np.asarray(data["y_future"]).ravel()
-    predictions_for_cal = {n: simulation_result[n]["p_future"] for n in ["Logistic Regression", "MLP", "XGBoost"] if n in simulation_result}
-    if predictions_for_cal:
-        cal_data = compute_calibration_from_predictions(y_future_arr, predictions_for_cal, n_bins=10)
-        if cal_data:
-            cal_fig = plot_calibration_curves(cal_data)
-            st.pyplot(cal_fig)
-            plt.close(cal_fig)
+    # 8) Model Stability Ranking
+    st.subheader("Model Stability Under Drift")
+    if baseline_future and metrics_future:
+        deltas = []
+        for name in ["Logistic Regression", "MLP", "XGBoost"]:
+            if name not in baseline_future or name not in metrics_future:
+                continue
+            b_base = baseline_future[name]["brier"]
+            b_curr = metrics_future[name]["brier"]
+            deltas.append((name, b_curr - b_base, b_curr, b_base))
+        if deltas:
+            deltas.sort(key=lambda x: x[1])  # smallest Brier increase = most robust
+            best = deltas[0][0]
+            st.success(f"**Most robust model under drift:** {best}")
+            st.caption("Ranked by smallest Brier increase from baseline (validation) to current (future with drift). "
+                       "Lower Brier degradation indicates better calibration and accuracy stability.")
+            for name, delta_b, b_curr, b_base in deltas:
+                st.write(f"- **{name}**: ΔBrier = {delta_b:+.4f} (baseline {b_base:.4f} → current {b_curr:.4f})")
 
-    # 9) Rolling Brier chart (future period)
-    y_future = data["y_future"]
+    # 9) Calibration: baseline (validation) + future (with drift), diagonal, explanation
+    st.subheader("Probability Calibration Under Distribution Shift")
+    y_future_arr = np.asarray(data["y_future"]).ravel()
+    y_val_arr = np.asarray(data["y_val"]).ravel()
+    baseline_preds_cal = st.session_state.get(SESSION_BASELINE_PREDICTIONS)
+    predictions_future = {n: simulation_result[n]["p_future"] for n in ["Logistic Regression", "MLP", "XGBoost"] if n in simulation_result}
+    if predictions_future:
+        cal_data_future = compute_calibration_from_predictions(y_future_arr, predictions_future, n_bins=10)
+        cal_data_val = None
+        if baseline_preds_cal:
+            preds_val = {n: baseline_preds_cal[n]["p_val"] for n in predictions_future if n in baseline_preds_cal}
+            if preds_val:
+                cal_data_val = compute_calibration_from_predictions(y_val_arr, preds_val, n_bins=10)
+        if cal_data_future:
+            fig_cal, ax_cal = plt.subplots(figsize=(7, 5))
+            colors = {"Logistic Regression": "#1f77b4", "MLP": "#ff7f0e", "XGBoost": "#2ca02c"}
+            ax_cal.plot([0, 1], [0, 1], "k--", alpha=0.5, label="Perfect calibration")
+            for name in cal_data_future:
+                if cal_data_val and name in cal_data_val:
+                    d = cal_data_val[name]
+                    ax_cal.plot(d["prob_pred"], d["prob_true"], "o--", color=colors.get(name, "gray"), alpha=0.7, label=f"{name} (validation)")
+                d = cal_data_future[name]
+                ax_cal.plot(d["prob_pred"], d["prob_true"], "s-", color=colors.get(name, "gray"), label=f"{name} (future)")
+            ax_cal.set_xlabel("Predicted Probability")
+            ax_cal.set_ylabel("Observed Frequency")
+            ax_cal.set_title("Probability Calibration Under Distribution Shift")
+            ax_cal.legend(loc="lower right", fontsize=8)
+            ax_cal.set_xlim(0, 1)
+            ax_cal.set_ylim(0, 1)
+            ax_cal.grid(True, alpha=0.3)
+            fig_cal.tight_layout()
+            st.pyplot(fig_cal)
+            plt.close(fig_cal)
+        st.caption("Worsening calibration (curves deviating from the diagonal) increases Brier Score and indicates concept drift.")
+
+    # 9) Model Performance Over Time (Brier vs Year) with Drift begins marker
+    y_future = np.asarray(data["y_future"]).ravel()
+    future_years_arr = data.get("future_years")
     n = len(y_future)
     win = min(max(1, window), n - 1) if n > 1 else 1
-    x_axis = np.arange(n - win + 1)
+    n_windows = n - win + 1
+    if future_years_arr is not None and len(future_years_arr) == n:
+        x_years = np.array([np.mean(future_years_arr[i : i + win]) for i in range(n_windows)])
+    else:
+        x_years = np.arange(n_windows)
     fig = go.Figure()
     for name in ["Logistic Regression", "MLP", "XGBoost"]:
         if name in simulation_result:
             p_f = simulation_result[name]["p_future"]
             briers = rolling_brier_scores(y_future, p_f, win)
-            fig.add_trace(go.Scatter(x=x_axis, y=briers, name=name, mode="lines"))
+            fig.add_trace(go.Scatter(x=x_years, y=briers, name=name, mode="lines"))
+    drift_params = st.session_state.get(SESSION_DRIFT_PARAMS)
+    if drift_params and getattr(drift_params, "drift_start_year", None) is not None and len(x_years) > 0:
+        drift_x = float(drift_params.drift_start_year)
+        if getattr(drift_params, "drift_start_month", None) is not None:
+            drift_x += (float(drift_params.drift_start_month) + 1) / 12.0
+        fig.add_vline(x=drift_x, line_dash="dash", line_color="red", annotation_text="Drift begins")
     fig.update_layout(
-        title="Brier Score Over Time (Future Holdout)",
-        xaxis_title="Time (window index)",
+        title="Model Performance Over Time (Brier Score vs Year)",
+        xaxis_title="Year",
         yaxis_title="Brier Score",
         legend=dict(yanchor="top", y=0.99, xanchor="left", x=0.01),
         height=400,
     )
     st.plotly_chart(fig, use_container_width=True)
 
-    # 10) Drift diagnostics: top drifting features (PSI)
-    st.subheader("Drift diagnostics")
+    # 10) Drift Detection Timeline (PSI vs Year)
+    future_years_psi = data.get("future_years")
     train_df = data["train_df"]
     future_df = data["future_df"]
-    target_col = data["target_col"]
     num_cols, cat_cols = get_preprocessor_config(dataset_name)
     feature_cols = [c for c in (num_cols + cat_cols) if c in train_df.columns and c in future_df.columns]
-    top_psi = psi_per_feature(train_df, future_df, feature_cols, top_n=8)
+    if future_years_psi is not None and len(future_years_psi) == len(future_df) and feature_cols:
+        unique_years = sorted(np.unique(future_years_psi))
+        psi_over_time = []
+        for yr in unique_years:
+            idx = np.where(future_years_psi == yr)[0]
+            if len(idx) < 10:
+                continue
+            slice_df = future_df.iloc[idx]
+            top_psi_yr = psi_per_feature(train_df, slice_df, feature_cols, top_n=len(feature_cols))
+            max_psi = max((p for _, p in top_psi_yr), default=0.0)
+            psi_over_time.append((yr, max_psi))
+        if psi_over_time:
+            years_psi = [x[0] for x in psi_over_time]
+            vals_psi = [x[1] for x in psi_over_time]
+            fig_psi = go.Figure()
+            fig_psi.add_trace(go.Scatter(x=years_psi, y=vals_psi, name="Max PSI (across features)", mode="lines+markers"))
+            fig_psi.add_hline(y=0.1, line_dash="dot", line_color="orange", annotation_text="Moderate (0.1)")
+            fig_psi.add_hline(y=0.2, line_dash="dot", line_color="red", annotation_text="Serious (0.2)")
+            if drift_params and getattr(drift_params, "drift_start_year", None) is not None:
+                fig_psi.add_vline(x=float(drift_params.drift_start_year), line_dash="dash", line_color="gray", annotation_text="Drift begins")
+            fig_psi.update_layout(title="Drift Detection Metrics Over Time (PSI vs Year)", xaxis_title="Year", yaxis_title="PSI", height=350)
+            st.plotly_chart(fig_psi, use_container_width=True)
+
+    # 11) Top 10 drifting features with Status
+    st.subheader("Drift diagnostics")
+    target_col = data["target_col"]
+    top_psi = psi_per_feature(train_df, future_df, feature_cols, top_n=10)
     if top_psi:
-        st.markdown("**Top drifting features (PSI)**")
-        for col, psi in top_psi:
-            st.caption(f"{col} — PSI: {psi:.4f} ({psi_status(psi)})")
+        st.markdown("**Top 10 drifting features (PSI)**")
+        rows = [(col, f"{psi:.4f}", psi_status(psi)) for col, psi in top_psi]
+        st.dataframe(
+            [{"Feature": r[0], "PSI": r[1], "Status": r[2]} for r in rows],
+            use_container_width=True,
+            hide_index=True,
+        )
     if num_cols and num_cols[0] in train_df.columns and num_cols[0] in future_df.columns:
         t_vals = train_df[num_cols[0]].dropna().values
         f_vals = future_df[num_cols[0]].dropna().values
@@ -482,10 +712,31 @@ def main() -> None:
     st.sidebar.caption("Data and models are cached. Adjust sliders then click **Run Simulation** to update metrics (no full recompute).")
 
     st.title("Model Reliability Lab")
-    st.markdown("Evaluating Machine Learning Models Under Distribution Shift")
     st.markdown(
-        "**Lifecycle:** Training Period → Validation (Out-of-Sample) → Future Holdout (Out-of-Sample) → Production Monitoring"
+        "Model Reliability Lab is an interactive dashboard that simulates how machine learning models behave under "
+        "**distribution shift** and **economic stress**. It demonstrates how **covariate drift**, **concept drift**, "
+        "and **label drift** affect predictive performance in production systems."
     )
+    with st.expander("What is Distribution Shift?"):
+        st.markdown(
+            "**Distribution shift** occurs when the data a model sees in production differs from the data it was "
+            "trained on. This can be due to changes in the population (who applies for credit), in the economy "
+            "(recession, rates), or in data collection. Models that performed well at training time may degrade "
+            "when the input or target distribution changes."
+        )
+    with st.expander("What is Population Stability Index (PSI)?"):
+        st.markdown(
+            "**PSI** measures how much a variable's distribution has shifted between two samples (e.g. train vs future). "
+            "PSI < 0.1 is typically considered stable; 0.1–0.2 indicates moderate drift; > 0.2 indicates serious "
+            "drift. It is commonly used in credit risk monitoring to flag features whose distribution has changed."
+        )
+    with st.expander("Why monitor Brier Score?"):
+        st.markdown(
+            "**Brier Score** measures the accuracy of probabilistic predictions (mean squared error between "
+            "predicted probability and outcome). It rewards both **calibration** (probabilities match observed "
+            "frequencies) and **discrimination**. When distribution shifts, calibration often worsens first, "
+            "so rising Brier Score is an early signal to investigate or retrain."
+        )
 
     if selected == "Results":
         st.subheader("Aggregate Results")
