@@ -1,0 +1,43 @@
+Model Reliability Lab – collected results
+============================================================
+Stress levels: noise in {0%, 30%}, default-rate shift in {0%, 30%}
+Time windows: Validation (2015-2016), Future (2017-2018)
+
+--- Logistic Regression ---
+  Validation (2015-2016)
+    noise=0% shift=0% -> ROC_AUC=0.6987 PR_AUC=0.3948 Brier=0.1559 ExpLoss=0.1714 default_rate=0.2145
+    noise=0% shift=30% -> ROC_AUC=0.6987 PR_AUC=0.3948 Brier=0.2200 ExpLoss=0.4714 default_rate=0.2145
+    noise=30% shift=0% -> ROC_AUC=0.6651 PR_AUC=0.3555 Brier=0.1593 ExpLoss=0.1785 default_rate=0.2145
+    noise=30% shift=30% -> ROC_AUC=0.6643 PR_AUC=0.3540 Brier=0.2281 ExpLoss=0.4788 default_rate=0.2145
+
+  Future (2017-2018)
+    noise=0% shift=0% -> ROC_AUC=0.6775 PR_AUC=0.3527 Brier=0.1614 ExpLoss=0.1702 default_rate=0.2163
+    noise=0% shift=30% -> ROC_AUC=0.6775 PR_AUC=0.3527 Brier=0.2233 ExpLoss=0.4699 default_rate=0.2163
+    noise=30% shift=0% -> ROC_AUC=0.6452 PR_AUC=0.3254 Brier=0.1654 ExpLoss=0.1780 default_rate=0.2163
+    noise=30% shift=30% -> ROC_AUC=0.6486 PR_AUC=0.3300 Brier=0.2310 ExpLoss=0.4772 default_rate=0.2163
+
+--- MLP (Neural Network) ---
+  Validation (2015-2016)
+    noise=0% shift=0% -> ROC_AUC=0.6978 PR_AUC=0.3927 Brier=0.1554 ExpLoss=0.1756 default_rate=0.2145
+    noise=0% shift=30% -> ROC_AUC=0.6978 PR_AUC=0.3927 Brier=0.2220 ExpLoss=0.4756 default_rate=0.2145
+    noise=30% shift=0% -> ROC_AUC=0.6762 PR_AUC=0.3631 Brier=0.1578 ExpLoss=0.1829 default_rate=0.2145
+    noise=30% shift=30% -> ROC_AUC=0.6760 PR_AUC=0.3614 Brier=0.2292 ExpLoss=0.4834 default_rate=0.2145
+
+  Future (2017-2018)
+    noise=0% shift=0% -> ROC_AUC=0.6825 PR_AUC=0.3536 Brier=0.1602 ExpLoss=0.1728 default_rate=0.2163
+    noise=0% shift=30% -> ROC_AUC=0.6825 PR_AUC=0.3536 Brier=0.2240 ExpLoss=0.4728 default_rate=0.2163
+    noise=30% shift=0% -> ROC_AUC=0.6655 PR_AUC=0.3376 Brier=0.1620 ExpLoss=0.1787 default_rate=0.2163
+    noise=30% shift=30% -> ROC_AUC=0.6629 PR_AUC=0.3387 Brier=0.2298 ExpLoss=0.4793 default_rate=0.2163
+
+--- XGBoost ---
+  Validation (2015-2016)
+    noise=0% shift=0% -> ROC_AUC=0.6981 PR_AUC=0.3891 Brier=0.1558 ExpLoss=0.1713 default_rate=0.2145
+    noise=0% shift=30% -> ROC_AUC=0.6981 PR_AUC=0.3891 Brier=0.2199 ExpLoss=0.4713 default_rate=0.2145
+    noise=30% shift=0% -> ROC_AUC=0.6562 PR_AUC=0.3299 Brier=0.1620 ExpLoss=0.2066 default_rate=0.2145
+    noise=30% shift=30% -> ROC_AUC=0.6596 PR_AUC=0.3317 Brier=0.2466 ExpLoss=0.5063 default_rate=0.2145
+
+  Future (2017-2018)
+    noise=0% shift=0% -> ROC_AUC=0.6823 PR_AUC=0.3485 Brier=0.1608 ExpLoss=0.1727 default_rate=0.2163
+    noise=0% shift=30% -> ROC_AUC=0.6823 PR_AUC=0.3481 Brier=0.2245 ExpLoss=0.4726 default_rate=0.2163
+    noise=30% shift=0% -> ROC_AUC=0.6464 PR_AUC=0.3195 Brier=0.1656 ExpLoss=0.2051 default_rate=0.2163
+    noise=30% shift=30% -> ROC_AUC=0.6428 PR_AUC=0.3124 Brier=0.2497 ExpLoss=0.5054 default_rate=0.2163

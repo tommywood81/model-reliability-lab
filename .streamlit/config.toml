@@ -1,0 +1,34 @@
+# Streamlit config for Model Reliability Lab
+# https://docs.streamlit.io/develop/concepts/configuration
+
+[server]
+# Serve static assets (e.g. fonts) correctly; can reduce font preload warnings
+enableStaticServing = true
+# Allow reuse of port on restart
+enableCORS = false
+enableXsrfProtection = true
+
+[browser]
+# Open app in default browser
+gatherUsageStats = false
+
+[client]
+# Show full tracebacks in the app on errors
+showErrorDetails = true
+
+[theme]
+# Explicit colors avoid "Invalid color passed" when Streamlit merges theme.sidebar
+primaryColor = "#FF4B4B"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F0F2F6"
+textColor = "#31333F"
+font = "sans-serif"
+headingFont = "sans-serif"
+codeFont = "monospace"
+
+[theme.sidebar]
+# Must be set to valid colors; empty string causes parseColor errors
+primaryColor = "#FF4B4B"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F0F2F6"
+textColor = "#31333F"
