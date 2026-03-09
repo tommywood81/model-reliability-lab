@@ -84,15 +84,21 @@ def simulate_drift(
     params: DriftParams,
     future_years: np.ndarray | None = None,
     future_months: np.ndarray | None = None,
+    model_override: str | None = None,
 ) -> Dict[str, Dict[str, np.ndarray]]:
     """
-    Run full drift simulation: feature noise -> predict -> time-aware label/concept shift.
+    Run drift simulation: feature noise -> predict -> time-aware label/concept shift.
+    If model_override is set, only that model runs (single-model path for performance).
     Returns dict model_name -> {"y_val", "p_val", "y_future", "p_future"} (arrays).
     """
+    if model_override is not None:
+        if model_override not in models:
+            raise ValueError(f"model_override '{model_override}' not in models: {list(models.keys())}")
+        models = {model_override: models[model_override]}
     logger.info(
-        "Simulating drift: noise=%.2f severity=%.2f speed=%s drift_start=%s/%s",
+        "Simulating drift: noise=%.2f severity=%.2f speed=%s drift_start=%s/%s models=%s",
         params.noise_level, params.downturn_severity, params.downturn_speed,
-        params.drift_start_year, params.drift_start_month,
+        params.drift_start_year, params.drift_start_month, list(models.keys()),
     )
     X_val_noisy = apply_feature_noise(X_val, params.noise_level, params.random_state)
     X_future_noisy = apply_feature_noise(X_future, params.noise_level, params.random_state)

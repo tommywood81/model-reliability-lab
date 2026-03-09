@@ -18,6 +18,12 @@ from src.config import (
     DATASET_HOME_CREDIT,
     DATASET_LENDING_CLUB,
 )
+from src.year_utils import (
+    DEFAULT_MAX_YEAR,
+    DEFAULT_MIN_YEAR,
+    compute_time_splits,
+    get_year_range,
+)
 
 # Split labels
 SPLIT_TRAIN = "train"
@@ -35,6 +41,8 @@ def create_temporal_split(
     df: pd.DataFrame,
     time_column: str | None = None,
     train_cutoff_year: int | None = None,
+    min_year: int | None = None,
+    max_year: int | None = None,
 ) -> Tuple[
     pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, str],
     np.ndarray, np.ndarray, np.ndarray,
@@ -103,27 +111,47 @@ def create_temporal_split(
         val_months = val_df["_month"].values
         future_months = future_df["_month"].values
     else:
+        # Synthetic: no time column. Map rows to years in [min_year, max_year] by training_cutoff.
         n = len(df)
-        df["synthetic_time"] = np.arange(n)
-        rows_per_year = max(1, n // SYNTHETIC_TOTAL_YEARS)
-        df["_year"] = (df["synthetic_time"] // rows_per_year).clip(
-            upper=SYNTHETIC_TOTAL_YEARS - 1
-        )
-        df = df.drop(columns=["synthetic_time"])
-        train_df = df[df["_year"] < SYNTHETIC_TRAIN_YEARS].copy()
-        val_df = df[
-            (df["_year"] >= SYNTHETIC_TRAIN_YEARS)
-            & (df["_year"] < SYNTHETIC_TRAIN_YEARS + SYNTHETIC_VAL_YEARS)
-        ].copy()
-        future_df = df[df["_year"] >= SYNTHETIC_TRAIN_YEARS + SYNTHETIC_VAL_YEARS].copy()
-        year_ranges = {
-            SPLIT_TRAIN: "Period 1–6",
-            SPLIT_VALIDATION_OOS: "Period 7–8",
-            SPLIT_FUTURE_OOS: "Period 9–10",
-        }
+        use_min = min_year if min_year is not None else DEFAULT_MIN_YEAR
+        use_max = max_year if max_year is not None else DEFAULT_MAX_YEAR
+        cutoff = train_cutoff_year
+        if cutoff is None or cutoff < use_min + 5 or cutoff > use_max - 4:
+            cutoff = use_max - 4
+        splits = compute_time_splits(use_min, use_max, cutoff)
+        n_train_years = splits["training_end"] - splits["training_start"] + 1
+        n_val_years = 2
+        n_future_years = 2
+        n_total = n_train_years + n_val_years + n_future_years
+        n_train = max(1, int(n * n_train_years / n_total))
+        n_val = max(1, int(n * n_val_years / n_total))
+        n_future = n - n_train - n_val
+        if n_future < 1:
+            n_future = 1
+            n_val = n - n_train - 1
+        idx = np.arange(n)
+        train_idx = idx[:n_train]
+        val_idx = idx[n_train : n_train + n_val]
+        future_idx = idx[n_train + n_val :]
+        # Assign years within each segment (spread across years for charts)
+        def assign_years(indices: np.ndarray, start_year: int, end_year: int) -> np.ndarray:
+            n_seg = len(indices)
+            years_seg = end_year - start_year + 1
+            return start_year + (np.arange(n_seg) % years_seg)
+        train_df = df.iloc[train_idx].copy()
+        val_df = df.iloc[val_idx].copy()
+        future_df = df.iloc[future_idx].copy()
+        train_df["_year"] = assign_years(train_idx, splits["training_start"], splits["training_end"])
+        val_df["_year"] = assign_years(val_idx, splits["validation_start"], splits["validation_end"])
+        future_df["_year"] = assign_years(future_idx, splits["future_start"], splits["future_end"])
         train_years_arr = train_df["_year"].values
         val_years_arr = val_df["_year"].values
         future_years_arr = future_df["_year"].values
+        year_ranges = {
+            SPLIT_TRAIN: splits["training"],
+            SPLIT_VALIDATION_OOS: splits["validation"],
+            SPLIT_FUTURE_OOS: splits["future_holdout"],
+        }
 
     for d in (train_df, val_df, future_df):
         d.drop(columns=["_year", "_month"], errors="ignore", inplace=True)
@@ -158,7 +186,7 @@ def load_give_me_some_credit(
     """
     Load Give Me Some Credit (cs-training.csv).
     Target: SeriousDlqin2yrs (1=default, 0=repaid).
-    Uses synthetic temporal split (no year column). train_cutoff_year ignored.
+    No time column; uses get_year_range for display range and maps rows to years by training_cutoff.
     """
     path = data_dir / "cs-training.csv"
     if not path.exists():
@@ -167,7 +195,11 @@ def load_give_me_some_credit(
     if "Unnamed: 0" in df.columns:
         df = df.drop(columns=["Unnamed: 0"])
     df = df.dropna(subset=["SeriousDlqin2yrs"])
-    out = create_temporal_split(df, time_column=None)
+    min_y, max_y = get_year_range(df, time_column=None)
+    cutoff = train_cutoff_year
+    if cutoff is None or cutoff < min_y + 5 or cutoff > max_y - 4:
+        cutoff = max_y - 4
+    out = create_temporal_split(df, time_column=None, train_cutoff_year=cutoff, min_year=min_y, max_year=max_y)
     return (out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9])
 
 
@@ -200,7 +232,11 @@ def load_home_credit(
     ]
     df = pd.read_csv(path, usecols=usecols, nrows=nrows)
     df = df.dropna(subset=["TARGET"])
-    out = create_temporal_split(df, time_column=None)
+    min_y, max_y = get_year_range(df, time_column=None)
+    cutoff = train_cutoff_year
+    if cutoff is None or cutoff < min_y + 5 or cutoff > max_y - 4:
+        cutoff = max_y - 4
+    out = create_temporal_split(df, time_column=None, train_cutoff_year=cutoff, min_year=min_y, max_year=max_y)
     return (out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9])
 
 
@@ -250,7 +286,11 @@ def load_german_credit(
     )
     df["TARGET"] = (df["class"] == 2).astype(int)
     df = df.drop(columns=["class"])
-    out = create_temporal_split(df, time_column=None)
+    min_y, max_y = get_year_range(df, time_column=None)
+    cutoff = train_cutoff_year
+    if cutoff is None or cutoff < min_y + 5 or cutoff > max_y - 4:
+        cutoff = max_y - 4
+    out = create_temporal_split(df, time_column=None, train_cutoff_year=cutoff, min_year=min_y, max_year=max_y)
     return (out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], out[8], out[9])
 
 
@@ -348,3 +388,21 @@ def get_dataset_load_fn(dataset_name: str):
     if dataset_name == DATASET_LENDING_CLUB:
         return load_lending_club, "target_default"
     raise ValueError(f"Unknown dataset: {dataset_name}")
+
+
+def get_dataset_year_range(dataset_name: str, data_dir: Path | None = None) -> tuple[int, int]:
+    """
+    Return (min_year, max_year) for the dataset without full load.
+    Used by the dashboard to set training cutoff slider range (min_year+5 to max_year-4).
+    """
+    data_dir = data_dir or DATA_RAW
+    if dataset_name == DATASET_LENDING_CLUB:
+        try:
+            csv_path = _find_lending_club_csv(Path(data_dir))
+            df = pd.read_csv(csv_path, usecols=["issue_d"], nrows=50000)
+            df["issue_d"] = pd.to_datetime(df["issue_d"], format="%b-%Y", errors="coerce")
+            df = df.dropna()
+            return get_year_range(df, "issue_d")
+        except Exception:
+            return (DEFAULT_MIN_YEAR, DEFAULT_MAX_YEAR)
+    return (DEFAULT_MIN_YEAR, DEFAULT_MAX_YEAR)
