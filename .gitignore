@@ -40,3 +40,5 @@ Thumbs.db
 
 # Data (large CSVs - use DVC or download separately)
 data/raw/
+
+data/raw/*.csv
