@@ -75,14 +75,35 @@ def load_lending_club_data(
     # Keep only the required columns plus the target
     df = df[REQUIRED_COLUMNS + ["target_default"]]
 
-    # Sort chronologically to make temporal splits straightforward
+    # Restrict to required date range so temporal splits are always non-empty
+    df = df.loc[(df["issue_d"].dt.year >= 2008) & (df["issue_d"].dt.year <= 2018)]
     df = df.sort_values("issue_d").reset_index(drop=True)
 
     if n_samples is not None and len(df) > n_samples:
-        # Sample a contiguous temporal window for performance while preserving order.
+        # Subsample while keeping all three periods: take proportionally from each.
         rng = np.random.default_rng(RANDOM_SEED)
-        start_idx = int(rng.integers(0, len(df) - n_samples))
-        df = df.iloc[start_idx : start_idx + n_samples].reset_index(drop=True)
+        train_mask = (df["issue_d"].dt.year >= 2008) & (df["issue_d"].dt.year <= 2014)
+        val_mask = (df["issue_d"].dt.year >= 2015) & (df["issue_d"].dt.year <= 2016)
+        future_mask = (df["issue_d"].dt.year >= 2017) & (df["issue_d"].dt.year <= 2018)
+        n_train = train_mask.sum()
+        n_val = val_mask.sum()
+        n_future = future_mask.sum()
+        total = n_train + n_val + n_future
+        target_train = max(1, int(n_samples * n_train / total))
+        target_val = max(1, int(n_samples * n_val / total))
+        target_future = max(1, n_samples - target_train - target_val)
+        if target_future < 1:
+            target_future = 1
+            target_train = n_samples - target_val - target_future
+        def _sample(idx, n_want):
+            if idx.sum() <= n_want:
+                return idx
+            chosen = rng.choice(np.where(idx)[0], size=n_want, replace=False)
+            out = np.zeros(len(df), dtype=bool)
+            out[chosen] = True
+            return out
+        keep = _sample(train_mask, min(target_train, n_train)) | _sample(val_mask, min(target_val, n_val)) | _sample(future_mask, min(target_future, n_future))
+        df = df.loc[keep].sort_values("issue_d").reset_index(drop=True)
 
     return df
 

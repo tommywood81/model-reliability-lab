@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import numpy as np
 import streamlit as st
+import matplotlib.pyplot as plt
 
 from data_loader import load_lending_club_data, temporal_split
-from metrics import compute_metrics, plot_calibration_curve, plot_roc_curve
+from metrics import compute_metrics
 from models import LogisticModel, MLPModel, XGBoostModel
 from preprocessing import train_val_future_matrices
 from stress import apply_default_rate_shift, apply_feature_noise
+from sklearn.calibration import calibration_curve
+from sklearn.metrics import roc_curve
 
 
 RANDOM_SEED = 42
 np.random.seed(RANDOM_SEED)
+
+NOISE_LEVELS_PCT = [0, 5, 10, 15, 20, 25, 30]
 
 
 @st.cache_data(show_spinner=True)
@@ -53,6 +58,30 @@ def train_models(arrays_scaled, arrays_raw):
     }
 
 
+@st.cache_data(show_spinner=True)
+def compute_degradation_curve(
+    time_window_key: str,
+    X_scaled: np.ndarray,
+    y_eval: np.ndarray,
+    X_raw: np.ndarray,
+    num_idx_scaled: np.ndarray,
+    num_idx_raw: np.ndarray,
+    model_logistic,
+    model_mlp,
+    model_xgb,
+):
+    """ROC AUC at each noise level for all three models. Cached by time window + data."""
+    noise_levels = [pct / 100.0 for pct in NOISE_LEVELS_PCT]
+    auc_log, auc_mlp, auc_xgb = [], [], []
+    for nl in noise_levels:
+        X_s_noisy = apply_feature_noise(X_scaled, num_idx_scaled, noise_level=nl)
+        X_r_noisy = apply_feature_noise(X_raw, num_idx_raw, noise_level=nl)
+        auc_log.append(compute_metrics(y_eval, model_logistic.predict_proba(X_s_noisy))["roc_auc"])
+        auc_mlp.append(compute_metrics(y_eval, model_mlp.predict_proba(X_s_noisy))["roc_auc"])
+        auc_xgb.append(compute_metrics(y_eval, model_xgb.predict_proba(X_r_noisy))["roc_auc"])
+    return NOISE_LEVELS_PCT, auc_log, auc_mlp, auc_xgb
+
+
 def main() -> None:
     st.set_page_config(
         page_title="Model Reliability Lab",
@@ -71,11 +100,8 @@ def main() -> None:
 
     models = train_models(arrays_scaled, arrays_raw)
 
-    # Sidebar controls
+    # Sidebar controls (no model dropdown)
     st.sidebar.header("Controls")
-    model_name = st.sidebar.selectbox(
-        "Model", list(models.keys()), index=0
-    )
     time_window = st.sidebar.selectbox(
         "Time window",
         ["Validation (2015–2016)", "Future (2017–2018)"],
@@ -91,66 +117,170 @@ def main() -> None:
     )
     default_shift_pct = st.sidebar.slider(
         "Default rate shift (+%)",
-        min_value=0.0,
-        max_value=5.0,
-        value=0.0,
-        step=0.5,
+        min_value=0,
+        max_value=30,
+        value=0,
+        step=5,
         help="Upward shift in predicted default probabilities.",
     )
 
     noise_level = noise_pct / 100.0
     default_shift = default_shift_pct / 100.0
 
-    # Select appropriate matrices and preprocessing artifacts per model
-    if model_name in ("Logistic Regression", "MLP (Neural Network)"):
-        arrays = arrays_scaled
-        artifacts = artifacts_scaled
-    else:
-        arrays = arrays_raw
-        artifacts = artifacts_raw
-
     if time_window.startswith("Validation"):
-        X_eval = arrays["X_val"]
-        y_eval = arrays["y_val"]
+        X_scaled = arrays_scaled["X_val"]
+        X_raw = arrays_raw["X_val"]
+        y_eval = arrays_scaled["y_val"]
     else:
-        X_eval = arrays["X_future"]
-        y_eval = arrays["y_future"]
+        X_scaled = arrays_scaled["X_future"]
+        X_raw = arrays_raw["X_future"]
+        y_eval = arrays_scaled["y_future"]
 
-    X_stress = apply_feature_noise(
-        X_eval, artifacts.numeric_indices, noise_level=noise_level
+    # Apply stress to eval features (both scaled and raw)
+    X_scaled_stress = apply_feature_noise(
+        X_scaled, artifacts_scaled.numeric_indices, noise_level=noise_level
+    )
+    X_raw_stress = apply_feature_noise(
+        X_raw, artifacts_raw.numeric_indices, noise_level=noise_level
     )
 
-    model = models[model_name]
-    proba = model.predict_proba(X_stress)
-    proba_stressed = apply_default_rate_shift(proba, shift=default_shift)
-
-    m = compute_metrics(y_eval, proba_stressed)
-
-    # Top metrics row
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("ROC AUC", f"{m['roc_auc']:.3f}")
-    col2.metric("PR AUC", f"{m['pr_auc']:.3f}")
-    col3.metric("Brier Score", f"{m['brier']:.3f}")
-    col4.metric("Expected Loss", f"{m['expected_loss']:.3f}")
-
-    st.markdown(
-        f"**Actual default rate** in this window: **{m['default_rate']:.3f}**"
+    # Predictions for all three models under stress
+    proba_log = apply_default_rate_shift(
+        models["Logistic Regression"].predict_proba(X_scaled_stress), shift=default_shift
+    )
+    proba_mlp = apply_default_rate_shift(
+        models["MLP (Neural Network)"].predict_proba(X_scaled_stress), shift=default_shift
+    )
+    proba_xgb = apply_default_rate_shift(
+        models["XGBoost"].predict_proba(X_raw_stress), shift=default_shift
     )
 
-    # Plots
-    roc_fig = plot_roc_curve(y_eval, proba_stressed)
-    calib_fig = plot_calibration_curve(y_eval, proba_stressed)
+    # Baseline: noise=0, shift=0 for all models
+    X_scaled_baseline = apply_feature_noise(
+        X_scaled, artifacts_scaled.numeric_indices, noise_level=0.0
+    )
+    X_raw_baseline = apply_feature_noise(
+        X_raw, artifacts_raw.numeric_indices, noise_level=0.0
+    )
+    proba_log_base = apply_default_rate_shift(
+        models["Logistic Regression"].predict_proba(X_scaled_baseline), shift=0.0
+    )
+    proba_mlp_base = apply_default_rate_shift(
+        models["MLP (Neural Network)"].predict_proba(X_scaled_baseline), shift=0.0
+    )
+    proba_xgb_base = apply_default_rate_shift(
+        models["XGBoost"].predict_proba(X_raw_baseline), shift=0.0
+    )
 
-    top_col, bottom_col = st.columns(2)
-    with top_col:
-        st.pyplot(roc_fig, clear_figure=True)
-    with bottom_col:
-        st.pyplot(calib_fig, clear_figure=True)
+    m_log = compute_metrics(y_eval, proba_log)
+    m_mlp = compute_metrics(y_eval, proba_mlp)
+    m_xgb = compute_metrics(y_eval, proba_xgb)
+    m_log_base = compute_metrics(y_eval, proba_log_base)
+    m_mlp_base = compute_metrics(y_eval, proba_mlp_base)
+    m_xgb_base = compute_metrics(y_eval, proba_xgb_base)
+
+    # Metrics panel: bar charts comparing all three models (stressed vs baseline delta)
+    model_names = ["Logistic Regression", "MLP", "XGBoost"]
+    metrics_data = {
+        "ROC AUC": {
+            "stressed": [m_log["roc_auc"], m_mlp["roc_auc"], m_xgb["roc_auc"]],
+            "delta": [m_log["roc_auc"] - m_log_base["roc_auc"], m_mlp["roc_auc"] - m_mlp_base["roc_auc"], m_xgb["roc_auc"] - m_xgb_base["roc_auc"]],
+        },
+        "PR AUC": {
+            "stressed": [m_log["pr_auc"], m_mlp["pr_auc"], m_xgb["pr_auc"]],
+            "delta": [m_log["pr_auc"] - m_log_base["pr_auc"], m_mlp["pr_auc"] - m_mlp_base["pr_auc"], m_xgb["pr_auc"] - m_xgb_base["pr_auc"]],
+        },
+        "Brier Score": {
+            "stressed": [m_log["brier"], m_mlp["brier"], m_xgb["brier"]],
+            "delta": [m_log["brier"] - m_log_base["brier"], m_mlp["brier"] - m_mlp_base["brier"], m_xgb["brier"] - m_xgb_base["brier"]],
+        },
+        "Expected Loss": {
+            "stressed": [m_log["expected_loss"], m_mlp["expected_loss"], m_xgb["expected_loss"]],
+            "delta": [m_log["expected_loss"] - m_log_base["expected_loss"], m_mlp["expected_loss"] - m_mlp_base["expected_loss"], m_xgb["expected_loss"] - m_xgb_base["expected_loss"]],
+        },
+    }
+    fig_metrics, axes = plt.subplots(2, 2, figsize=(10, 6))
+    axes = axes.flatten()
+    colors = ["#2ecc71", "#3498db", "#9b59b6"]
+    x = np.arange(len(model_names))
+    width = 0.5
+    for ax, (metric_name, data) in zip(axes, metrics_data.items()):
+        bars = ax.bar(x, data["stressed"], width=width, color=colors, edgecolor="black", linewidth=0.5)
+        ax.set_ylabel(metric_name)
+        ax.set_xticks(x)
+        ax.set_xticklabels(model_names, rotation=15, ha="right")
+        for i, (bar, d) in enumerate(zip(bars, data["delta"])):
+            sgn = "+" if d >= 0 else ""
+            ax.annotate(f"Δ{sgn}{d:.3f}", xy=(bar.get_x() + bar.get_width() / 2, bar.get_height()), xytext=(0, 4), textcoords="offset points", ha="center", va="bottom", fontsize=9)
+        ax.grid(alpha=0.3, axis="y")
+    fig_metrics.suptitle("Model Metrics Under Stress (Δ = stressed − baseline)", fontsize=12)
+    fig_metrics.tight_layout()
+    st.pyplot(fig_metrics, clear_figure=True)
+    st.caption("Delta = stressed − baseline. ROC/PR AUC: ↓ is degradation. Brier & Expected Loss: ↑ is worsening.")
+    st.markdown(f"**Actual default rate** in this window: **{m_log['default_rate']:.3f}**")
+
+    # ROC curve: all 3 models on one chart
+    fpr_log, tpr_log, _ = roc_curve(y_eval, proba_log)
+    fpr_mlp, tpr_mlp, _ = roc_curve(y_eval, proba_mlp)
+    fpr_xgb, tpr_xgb, _ = roc_curve(y_eval, proba_xgb)
+    roc_fig, roc_ax = plt.subplots(figsize=(6, 4))
+    roc_ax.plot(fpr_log, tpr_log, label=f"Logistic Regression (AUC={m_log['roc_auc']:.3f})")
+    roc_ax.plot(fpr_mlp, tpr_mlp, label=f"MLP (AUC={m_mlp['roc_auc']:.3f})")
+    roc_ax.plot(fpr_xgb, tpr_xgb, label=f"XGBoost (AUC={m_xgb['roc_auc']:.3f})")
+    roc_ax.plot([0, 1], [0, 1], linestyle="--", color="gray", label="Random")
+    roc_ax.set_xlabel("False Positive Rate")
+    roc_ax.set_ylabel("True Positive Rate")
+    roc_ax.set_title("ROC Curve Comparison Under Stress")
+    roc_ax.legend(loc="lower right")
+    roc_ax.grid(alpha=0.3)
+    roc_fig.tight_layout()
+    st.pyplot(roc_fig, clear_figure=True)
+
+    # Calibration curve: all 3 models on one chart
+    pt_log, pp_log = calibration_curve(y_eval, proba_log, n_bins=10, strategy="quantile")
+    pt_mlp, pp_mlp = calibration_curve(y_eval, proba_mlp, n_bins=10, strategy="quantile")
+    pt_xgb, pp_xgb = calibration_curve(y_eval, proba_xgb, n_bins=10, strategy="quantile")
+    calib_fig, calib_ax = plt.subplots(figsize=(6, 4))
+    calib_ax.plot([0, 1], [0, 1], linestyle="--", color="gray", label="Perfect calibration")
+    calib_ax.plot(pp_log, pt_log, marker="o", label="Logistic Regression")
+    calib_ax.plot(pp_mlp, pt_mlp, marker="s", label="MLP")
+    calib_ax.plot(pp_xgb, pt_xgb, marker="^", label="XGBoost")
+    calib_ax.set_xlabel("Predicted probability")
+    calib_ax.set_ylabel("Observed default rate")
+    calib_ax.set_title("Calibration Under Distribution Shift")
+    calib_ax.legend(loc="upper left")
+    calib_ax.grid(alpha=0.3)
+    calib_fig.tight_layout()
+    st.pyplot(calib_fig, clear_figure=True)
+
+    # Model robustness to feature noise (degradation curve, cached by time window)
+    st.subheader("Model Robustness to Feature Noise")
+    noise_pcts, auc_log, auc_mlp, auc_xgb = compute_degradation_curve(
+        time_window,
+        X_scaled,
+        y_eval,
+        X_raw,
+        artifacts_scaled.numeric_indices,
+        artifacts_raw.numeric_indices,
+        models["Logistic Regression"],
+        models["MLP (Neural Network)"],
+        models["XGBoost"],
+    )
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(noise_pcts, auc_log, label="Logistic Regression")
+    ax.plot(noise_pcts, auc_mlp, label="MLP")
+    ax.plot(noise_pcts, auc_xgb, label="XGBoost")
+    ax.set_xlabel("Feature Noise (%)")
+    ax.set_ylabel("ROC AUC")
+    ax.set_title("Model Robustness to Feature Noise")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    st.pyplot(fig, clear_figure=True)
 
     with st.expander("Current configuration details"):
         st.write(
             {
-                "model": model_name,
                 "time_window": time_window,
                 "noise_level_pct": noise_pct,
                 "default_shift_pct": default_shift_pct,

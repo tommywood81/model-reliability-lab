@@ -36,7 +36,6 @@ class LogisticModel:
         self._model = LogisticRegression(
             C=self.C,
             max_iter=self.max_iter,
-            n_jobs=-1,
             random_state=RANDOM_SEED,
             solver="lbfgs",
         )
