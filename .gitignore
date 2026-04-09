@@ -38,7 +38,10 @@ Thumbs.db
 # Jupyter
 .ipynb_checkpoints/
 
-# Data (large CSVs - use DVC or download separately)
+# Data artifacts (large files - keep out of git)
 data/raw/
-
 data/raw/*.csv
+data/raw/*.parquet
+data/raw/*.pkl
+data/raw/*.feather
+experiments/model_cache/
